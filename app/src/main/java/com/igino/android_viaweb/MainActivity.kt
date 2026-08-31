@@ -18,6 +18,7 @@ import android.view.accessibility.AccessibilityManager
 import android.accessibilityservice.AccessibilityServiceInfo
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Watch
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -62,6 +63,7 @@ import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.BatteryFull
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Watch
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -111,24 +113,12 @@ import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.system.exitProcess
 
-private const val SCREEN_MIRROR_TAG = "INTERNAL://SCREEN_MIRROR"
 private const val NOTIFICATIONS_TAG = "INTERNAL://NOTIFICATIONS"
 private const val GPS_TAG = "INTERNAL://GPS"
 private const val BATTERY_TAG = "INTERNAL://BATTERY"
 private const val APPS_TAG = "INTERNAL://APPS"
 private const val LOGCAT_TAG = "INTERNAL://LOGCAT"
-
-private fun isAccessibilityServiceEnabled(context: Context): Boolean {
-    val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
-    val enabledServices = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_GENERIC)
-    for (service in enabledServices) {
-        if (service.resolveInfo.serviceInfo.packageName == context.packageName &&
-            service.resolveInfo.serviceInfo.name == RemoteControlService::class.java.name) {
-            return true
-        }
-    }
-    return false
-}
+private const val PEBBLE_TAG = "INTERNAL://PEBBLE"
 
 class MainActivity : ComponentActivity() {
     private var server: EmbeddedServer<*, *>? = null
@@ -143,6 +133,8 @@ class MainActivity : ComponentActivity() {
     private var backgroundThread: HandlerThread? = null
     private var cameraManager: CameraManager? = null
     private var cameraId: String? = null
+
+    private var lastPebbleScreenshot: Bitmap? = null
 
     private var photoDeferred: CompletableDeferred<File>? = null
     private var lastPhotoFile: File? = null
@@ -265,18 +257,6 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private val projectionLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == RESULT_OK && result.data != null) {
-            val serviceIntent = Intent(this, ProjectionService::class.java).apply {
-                putExtra("resultCode", result.resultCode)
-                putExtra("resultData", result.data)
-            }
-            ContextCompat.startForegroundService(this, serviceIntent)
-        }
-    }
-
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { isGranted: Boolean ->
@@ -345,22 +325,16 @@ class MainActivity : ComponentActivity() {
             favoritePaths.addAll(loadedFavorites)
         }
         if (!favoritePaths.contains(currentServedPath)) favoritePaths.add(currentServedPath)
-        if (!favoritePaths.contains(SCREEN_MIRROR_TAG)) favoritePaths.add(SCREEN_MIRROR_TAG)
         if (!favoritePaths.contains(NOTIFICATIONS_TAG)) favoritePaths.add(NOTIFICATIONS_TAG)
         if (!favoritePaths.contains(GPS_TAG)) favoritePaths.add(GPS_TAG)
         if (!favoritePaths.contains(BATTERY_TAG)) favoritePaths.add(BATTERY_TAG)
         if (!favoritePaths.contains(APPS_TAG)) favoritePaths.add(APPS_TAG)
         if (!favoritePaths.contains(LOGCAT_TAG)) favoritePaths.add(LOGCAT_TAG)
+        if (!favoritePaths.contains(PEBBLE_TAG)) favoritePaths.add(PEBBLE_TAG)
 
         if (!isNotificationServiceEnabled()) {
             try {
                 startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))
-            } catch (e: Exception) { e.printStackTrace() }
-        }
-
-        if (!isAccessibilityServiceEnabled(this)) {
-            try {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             } catch (e: Exception) { e.printStackTrace() }
         }
 
@@ -374,34 +348,24 @@ class MainActivity : ComponentActivity() {
                     currentServedPath = currentServedPath,
                     favoritePaths = favoritePaths,
                     onPathChanged = { newPath ->
-                        if (newPath != SCREEN_MIRROR_TAG && currentServedPath == SCREEN_MIRROR_TAG) {
-                            stopService(Intent(this, ProjectionService::class.java))
-                        }
                         if (newPath != GPS_TAG && currentServedPath == GPS_TAG) {
                             stopLocationUpdates()
                         }
                         
                         when (newPath) {
-                            SCREEN_MIRROR_TAG -> {
-                                if (!isAccessibilityServiceEnabled(this)) {
-                                    try {
-                                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                                    } catch (e: Exception) { e.printStackTrace() }
-                                }
-                                startScreenProjection()
-                            }
                             NOTIFICATIONS_TAG -> startNotificationsServing()
                             GPS_TAG -> startGpsServing()
                             BATTERY_TAG -> startBatteryServing()
                             APPS_TAG -> startAppsServing()
                             LOGCAT_TAG -> startLogcatServing()
+                            PEBBLE_TAG -> startPebbleServing()
                             else -> {
                                 currentServedPath = newPath
                             }
                         }
                     },
                     onToggleFavorite = { path ->
-                        if (path == SCREEN_MIRROR_TAG || path == NOTIFICATIONS_TAG || path == GPS_TAG || path == BATTERY_TAG || path == APPS_TAG || path == LOGCAT_TAG) return@Android_viawebApp
+                        if (path == NOTIFICATIONS_TAG || path == GPS_TAG || path == BATTERY_TAG || path == APPS_TAG || path == LOGCAT_TAG || path == PEBBLE_TAG) return@Android_viawebApp
                         if (favoritePaths.contains(path)) {
                             if (path != defaultDir.absolutePath) {
                                 favoritePaths.remove(path)
@@ -416,12 +380,6 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-    }
-
-    private fun startScreenProjection() {
-        val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projectionLauncher.launch(mpManager.createScreenCaptureIntent())
-        currentServedPath = SCREEN_MIRROR_TAG
     }
 
     private fun startNotificationsServing() {
@@ -447,6 +405,60 @@ class MainActivity : ComponentActivity() {
 
     private fun startLogcatServing() {
         currentServedPath = LOGCAT_TAG
+    }
+
+    private fun startPebbleServing() {
+        currentServedPath = PEBBLE_TAG
+    }
+
+    private fun getPebbleHtml(): String {
+        return """
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <title>Pebble Smartwatch</title>
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <style>
+                    body { font-family: sans-serif; padding: 20px; background-color: #f0f2f5; text-align: center; }
+                    .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 400px; margin: 0 auto; }
+                    h1 { color: #1877f2; }
+                    .screenshot-container { margin: 20px 0; border: 10px solid #333; border-radius: 20px; background: #000; padding: 5px; display: inline-block; }
+                    #pebble-screen { width: 144px; height: 168px; background: #888; display: block; image-rendering: pixelated; }
+                    .btn-capture { background: #1877f2; color: white; border: none; padding: 12px 24px; border-radius: 8px; font-weight: bold; cursor: pointer; font-size: 1rem; }
+                    .btn-capture:active { transform: scale(0.98); }
+                </style>
+            </head>
+            <body>
+                ${getSidebarHtml()}
+                <div class="card">
+                    <h1>Pebble Screenshot</h1>
+                    <div class="screenshot-container">
+                        <img id="pebble-screen" src="/api/pebble-screenshot" alt="Pebble Screen">
+                    </div>
+                    <br>
+                    <button class="btn-capture" onclick="takeScreenshot()">CAPTURE SCREENSHOT</button>
+                </div>
+                <script>
+                    async function takeScreenshot() {
+                        const btn = event.target;
+                        btn.innerText = 'CAPTURING...';
+                        btn.disabled = true;
+                        try {
+                            const resp = await fetch('/api/pebble-take-screenshot', { method: 'POST' });
+                            if (resp.ok) {
+                                document.getElementById('pebble-screen').src = '/api/pebble-screenshot?t=' + new Date().getTime();
+                            } else {
+                                alert('Failed to take screenshot');
+                            }
+                        } catch (e) { console.error(e); }
+                        btn.innerText = 'CAPTURE SCREENSHOT';
+                        btn.disabled = false;
+                    }
+                </script>
+                ${getWatchdogScript(PEBBLE_TAG)}
+            </body>
+            </html>
+        """.trimIndent()
     }
 
     private fun getLogcatHtml(): String {
@@ -590,12 +602,12 @@ class MainActivity : ComponentActivity() {
     private fun getSidebarHtml(): String {
         val favoritesHtml = favoritePaths.joinToString("") { path ->
             val label = when (path) {
-                SCREEN_MIRROR_TAG -> "Screen Mirror"
                 NOTIFICATIONS_TAG -> "Notifications"
                 GPS_TAG -> "GPS Tracker"
                 BATTERY_TAG -> "Battery Status"
                 APPS_TAG -> "Apps"
                 LOGCAT_TAG -> "Logcat"
+                PEBBLE_TAG -> "Pebble"
                 else -> File(path).name.ifEmpty { "Root" }
             }
             val activeClass = if (path == currentServedPath) "active" else ""
@@ -798,92 +810,6 @@ class MainActivity : ComponentActivity() {
         """.trimIndent()
     }
 
-    private fun getProjectionHtml(): String {
-        return """
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <title>Phone Screen Mirror</title>
-                <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                <style>
-                    body { font-family: sans-serif; margin: 0; background-color: #000; color: white; height: 100%; width: 100%; overflow: hidden; position: fixed; }
-                    #stream { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: contain; }
-                    .overlay { position: absolute; bottom: 10px; right: 10px; background: rgba(0,0,0,0.5); padding: 8px 20px; border-radius: 20px; font-size: 0.9rem; z-index: 100; opacity: 0.7; pointer-events: none; }
-                    .res-controls { position: absolute; top: 15px; left: 15px; display: flex; gap: 10px; z-index: 100; flex-wrap: wrap; max-width: 90vw; }
-                    .res-btn { background: rgba(0,0,0,0.6); border: 2px solid white; color: white; padding: 12px 20px; border-radius: 10px; cursor: pointer; font-size: 1rem; font-weight: bold; transition: all 0.2s; white-space: nowrap; }
-                    .res-btn:hover { background: rgba(255,255,255,0.2); transform: scale(1.05); }
-                    .res-btn.active { background: #2196F3; border-color: #2196F3; box-shadow: 0 0 15px rgba(33, 150, 243, 0.5); }
-                </style>
-            </head>
-            <body>
-                ${getSidebarHtml()}
-                <img id="stream" src="/api/projection" alt="Screen Mirror" onmousedown="handleStart(event)" onmouseup="handleEnd(event)" ontouchstart="handleStart(event)" ontouchend="handleEnd(event)" style="cursor: crosshair;">
-                <div class="res-controls">
-                    <button class="res-btn" onclick="setRes(426, 240, this)">240p</button>
-                    <button class="res-btn active" onclick="setRes(640, 360, this)">360p</button>
-                    <button class="res-btn" onclick="setRes(854, 480, this)">480p</button>
-                    <button class="res-btn" onclick="setRes(1280, 720, this)">720p</button>
-                    <button class="res-btn" style="background: #f44336;" onclick="rotateScreen()">🔄 ROTATE</button>
-                </div>
-                <div class="overlay">Screen Mirror Mode</div>
-                <script>
-                    let startX, startY, startTime;
-                    function handleStart(e) {
-                        e.preventDefault();
-                        const rect = e.target.getBoundingClientRect();
-                        const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-                        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-                        startX = (clientX - rect.left) / rect.width;
-                        startY = (clientY - rect.top) / rect.height;
-                        startTime = new Date().getTime();
-                    }
-                    async function handleEnd(e) {
-                        e.preventDefault();
-                        const rect = e.target.getBoundingClientRect();
-                        const clientX = (e.changedTouches ? e.changedTouches[0].clientX : e.clientX);
-                        const clientY = (e.changedTouches ? e.changedTouches[0].clientY : e.clientY);
-                        const endX = (clientX - rect.left) / rect.width;
-                        const endY = (clientY - rect.top) / rect.height;
-                        const duration = new Date().getTime() - startTime;
-
-                        if (Math.abs(endX - startX) < 0.02 && Math.abs(endY - startY) < 0.02) {
-                            fetch(`/api/touch?x=${"$"}{startX}&y=${"$"}{startY}`, { method: 'POST' });
-                        } else {
-                            fetch(`/api/swipe?x1=${"$"}{startX}&y1=${"$"}{startY}&x2=${"$"}{endX}&y2=${"$"}{endY}&duration=${"$"}{duration}`, { method: 'POST' });
-                        }
-                    }
-
-                    async function rotateScreen() {
-                        try {
-                            const response = await fetch('/api/rotate-screen', { method: 'POST' });
-                            const data = await response.json();
-                            if (data.error) alert(data.error);
-                            else {
-                                // Reloading stream might be needed to adapt to new aspect ratio
-                                setTimeout(() => {
-                                    const stream = document.getElementById('stream');
-                                    stream.src = '/api/projection?t=' + new Date().getTime();
-                                }, 1000);
-                            }
-                        } catch (e) { console.error(e); }
-                    }
-                    async function setRes(w, h, btn) {
-                        try {
-                            await fetch(`/api/projection-res?w=${"$"}{w}&h=${"$"}{h}`, { method: 'POST' });
-                            document.querySelectorAll('.res-btn').forEach(b => b.classList.remove('active'));
-                            btn.classList.add('active');
-                        } catch (e) { console.error(e); }
-                    }
-                    document.getElementById('stream').onerror = function() {
-                        setTimeout(() => { this.src = '/api/projection?t=' + new Date().getTime(); }, 1000);
-                    };
-                </script>
-                ${getWatchdogScript(SCREEN_MIRROR_TAG)}
-            </body>
-            </html>
-        """.trimIndent()
-    }
-
     private fun getNotificationsHtml(): String {
         return """
             <!DOCTYPE html>
@@ -933,7 +859,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun exitApp() {
-        stopService(Intent(this, ProjectionService::class.java))
         stopLocationUpdates()
         server?.stop(500, 1000)
         captureSession?.close()
@@ -1194,81 +1119,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                get("/api/projection") {
-                    call.respondBytesWriter(ContentType.parse("multipart/x-mixed-replace; boundary=--frame")) {
-                        try {
-                            while (true) {
-                                val frame = ProjectionService.lastFrame
-                                if (frame != null) {
-                                    writeStringUtf8("--frame\r\n")
-                                    writeStringUtf8("Content-Type: image/jpeg\r\n")
-                                    writeStringUtf8("Content-Length: ${frame.size}\r\n\r\n")
-                                    writeFully(frame)
-                                    writeStringUtf8("\r\n")
-                                    flush()
-                                }
-                                delay(60) // High FPS
-                            }
-                        } catch (e: Exception) { }
-                    }
-                }
-
-                post("/api/projection-res") {
-                    val w = call.request.queryParameters["w"]?.toIntOrNull() ?: 640
-                    val h = call.request.queryParameters["h"]?.toIntOrNull() ?: 360
-                    val intent = Intent(this@MainActivity, ProjectionService::class.java).apply {
-                        putExtra("width", w)
-                        putExtra("height", h)
-                    }
-                    startService(intent)
-                    call.respondText("{\"status\": \"updated\"}", ContentType.Application.Json)
-                }
-
-                post("/api/touch") {
-                    val x = call.request.queryParameters["x"]?.toFloatOrNull() ?: 0f
-                    val y = call.request.queryParameters["y"]?.toFloatOrNull() ?: 0f
-                    
-                    val metrics = resources.displayMetrics
-                    val screenX = x * metrics.widthPixels
-                    val screenY = y * metrics.heightPixels
-                    
-                    RemoteControlService.instance?.dispatchClick(screenX, screenY)
-                    call.respondText("{\"status\": \"touched\"}", ContentType.Application.Json)
-                }
-
-                post("/api/swipe") {
-                    val x1 = call.request.queryParameters["x1"]?.toFloatOrNull() ?: 0f
-                    val y1 = call.request.queryParameters["y1"]?.toFloatOrNull() ?: 0f
-                    val x2 = call.request.queryParameters["x2"]?.toFloatOrNull() ?: 0f
-                    val y2 = call.request.queryParameters["y2"]?.toFloatOrNull() ?: 0f
-                    val duration = call.request.queryParameters["duration"]?.toLongOrNull() ?: 300L
-
-                    val metrics = resources.displayMetrics
-                    val screenX1 = x1 * metrics.widthPixels
-                    val screenY1 = y1 * metrics.heightPixels
-                    val screenX2 = x2 * metrics.widthPixels
-                    val screenY2 = y2 * metrics.heightPixels
-
-                    RemoteControlService.instance?.dispatchSwipe(screenX1, screenY1, screenX2, screenY2, duration)
-                    call.respondText("{\"status\": \"swiped\"}", ContentType.Application.Json)
-                }
-
-                post("/api/rotate-screen") {
-                    if (Settings.System.canWrite(this@MainActivity)) {
-                        try {
-                            val currentRotation = Settings.System.getInt(contentResolver, Settings.System.USER_ROTATION, Surface.ROTATION_0)
-                            val nextRotation = (currentRotation + 1) % 4
-                            Settings.System.putInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0)
-                            Settings.System.putInt(contentResolver, Settings.System.USER_ROTATION, nextRotation)
-                            call.respondText("{\"status\": \"rotated\", \"value\": $nextRotation}", ContentType.Application.Json)
-                        } catch (e: Exception) {
-                            call.respond(HttpStatusCode.InternalServerError, "{\"error\": \"${e.message}\"}")
-                        }
-                    } else {
-                        call.respond(HttpStatusCode.Forbidden, "{\"error\": \"Write Settings permission not granted\"}")
-                    }
-                }
-
                 get("/api/notifications") {
                     val list = NotificationReceiverService.notifications
                     val json = Gson().toJson(list)
@@ -1282,11 +1132,7 @@ class MainActivity : ComponentActivity() {
                 post("/api/change-mode") {
                     val path = call.request.queryParameters["path"] ?: return@post call.respond(HttpStatusCode.BadRequest)
                     runOnUiThread {
-                        if (path != SCREEN_MIRROR_TAG && currentServedPath == SCREEN_MIRROR_TAG) {
-                            stopService(Intent(this@MainActivity, ProjectionService::class.java))
-                        }
                         when (path) {
-                            SCREEN_MIRROR_TAG -> startScreenProjection()
                             NOTIFICATIONS_TAG -> startNotificationsServing()
                             GPS_TAG -> startGpsServing()
                             BATTERY_TAG -> startBatteryServing()
@@ -1347,15 +1193,51 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                get("/api/pebble-screenshot") {
+                    val bitmap = lastPebbleScreenshot
+                    if (bitmap != null) {
+                        val out = ByteArrayOutputStream()
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        call.respondBytes(out.toByteArray(), ContentType.Image.PNG)
+                    } else {
+                        // Return a default blank pebble screen
+                        val dummy = Bitmap.createBitmap(144, 168, Bitmap.Config.ARGB_8888)
+                        dummy.eraseColor(android.graphics.Color.DKGRAY)
+                        val out = ByteArrayOutputStream()
+                        dummy.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        call.respondBytes(out.toByteArray(), ContentType.Image.PNG)
+                    }
+                }
+
+                post("/api/pebble-take-screenshot") {
+                    // MOCK Implementation for Pebble Screenshot
+                    // In a real scenario, this would communicate via Bluetooth with the watch
+                    val mockBitmap = Bitmap.createBitmap(144, 168, Bitmap.Config.ARGB_8888)
+                    val canvas = android.graphics.Canvas(mockBitmap)
+                    val paint = android.graphics.Paint()
+                    
+                    // Random background
+                    val colors = listOf(android.graphics.Color.BLUE, android.graphics.Color.RED, android.graphics.Color.GREEN, android.graphics.Color.BLACK)
+                    mockBitmap.eraseColor(colors.random())
+                    
+                    paint.color = android.graphics.Color.WHITE
+                    paint.textSize = 20f
+                    canvas.drawText("Pebble Watch", 10f, 50f, paint)
+                    canvas.drawText(SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date()), 10f, 100f, paint)
+                    
+                    lastPebbleScreenshot = mockBitmap
+                    call.respondText("OK")
+                }
+
                 get("/") {
                     val currentPath = currentServedPath
                     when (currentPath) {
-                        SCREEN_MIRROR_TAG -> call.respondText(getProjectionHtml(), ContentType.Text.Html)
                         NOTIFICATIONS_TAG -> call.respondText(getNotificationsHtml(), ContentType.Text.Html)
                         GPS_TAG -> call.respondText(getGpsHtml(), ContentType.Text.Html)
                         BATTERY_TAG -> call.respondText(getBatteryHtml(), ContentType.Text.Html)
                         APPS_TAG -> call.respondText(getAppsHtml(), ContentType.Text.Html)
                         LOGCAT_TAG -> call.respondText(getLogcatHtml(), ContentType.Text.Html)
+                        PEBBLE_TAG -> call.respondText(getPebbleHtml(), ContentType.Text.Html)
                         else -> {
                             val dir = File(currentPath)
                             val indexHtml = File(dir, "index.html")
@@ -1373,12 +1255,12 @@ class MainActivity : ComponentActivity() {
                     val currentPath = currentServedPath
                     if (relativePath == "index.html" || relativePath == "index.htm") {
                         when (currentPath) {
-                            SCREEN_MIRROR_TAG -> { call.respondText(getProjectionHtml(), ContentType.Text.Html); return@get }
                             NOTIFICATIONS_TAG -> { call.respondText(getNotificationsHtml(), ContentType.Text.Html); return@get }
                             GPS_TAG -> { call.respondText(getGpsHtml(), ContentType.Text.Html); return@get }
                             BATTERY_TAG -> { call.respondText(getBatteryHtml(), ContentType.Text.Html); return@get }
                             APPS_TAG -> { call.respondText(getAppsHtml(), ContentType.Text.Html); return@get }
                             LOGCAT_TAG -> { call.respondText(getLogcatHtml(), ContentType.Text.Html); return@get }
+                            PEBBLE_TAG -> { call.respondText(getPebbleHtml(), ContentType.Text.Html); return@get }
                         }
                     }
                     val requestedFile = File(File(currentPath), relativePath)
@@ -1421,7 +1303,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        stopService(Intent(this, ProjectionService::class.java))
         stopLocationUpdates()
         server?.stop(1000, 5000)
         captureSession?.close()
@@ -1511,12 +1392,12 @@ fun HomeScreen(serverUrl: String, currentServedPath: String, padding: androidx.c
         Spacer(modifier = Modifier.height(16.dp))
         Text(
             text = when(currentServedPath) {
-                SCREEN_MIRROR_TAG -> "Screen Mirroring Active"
                 NOTIFICATIONS_TAG -> "Notifications Display Active"
                 GPS_TAG -> "GPS Tracking Active"
                 BATTERY_TAG -> "Battery Monitor Active"
                 APPS_TAG -> "App Launcher Active"
                 LOGCAT_TAG -> "System Logcat Active"
+                PEBBLE_TAG -> "Pebble Screenshot Active"
                 else -> "Serving: $currentServedPath"
             },
             style = MaterialTheme.typography.bodyMedium,
@@ -1543,12 +1424,12 @@ fun FavoritesScreen(
                 ) {
                     Icon(
                         imageVector = when(path) {
-                            SCREEN_MIRROR_TAG -> Icons.Default.Favorite
                             NOTIFICATIONS_TAG -> Icons.Default.Notifications
                             GPS_TAG -> Icons.Default.LocationOn
                             BATTERY_TAG -> Icons.Default.BatteryFull
                             APPS_TAG -> Icons.Default.Apps
                             LOGCAT_TAG -> Icons.Default.List
+                            PEBBLE_TAG -> Icons.Default.Watch
                             else -> Icons.Default.Folder
                         },
                         contentDescription = null,
@@ -1558,24 +1439,24 @@ fun FavoritesScreen(
                     Column {
                         Text(
                             text = when(path) {
-                                SCREEN_MIRROR_TAG -> "Screen Mirror"
                                 NOTIFICATIONS_TAG -> "Notifications"
                                 GPS_TAG -> "GPS Tracker"
                                 BATTERY_TAG -> "Battery Status"
                                 APPS_TAG -> "App Launcher"
                                 LOGCAT_TAG -> "System Logcat"
+                                PEBBLE_TAG -> "Pebble Watch"
                                 else -> File(path).name.ifEmpty { "Root" }
                             },
                             style = MaterialTheme.typography.bodyLarge
                         )
                         Text(
                             text = when(path) {
-                                SCREEN_MIRROR_TAG -> "Live Web Projection"
                                 NOTIFICATIONS_TAG -> "Last 10 Notifications"
                                 GPS_TAG -> "Live Position Data"
                                 BATTERY_TAG -> "Level and Health Info"
                                 APPS_TAG -> "Launch Installed Apps"
                                 LOGCAT_TAG -> "Live Android Logs"
+                                PEBBLE_TAG -> "Watch Screenshot"
                                 else -> path
                             },
                             style = MaterialTheme.typography.bodySmall
