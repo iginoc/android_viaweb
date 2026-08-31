@@ -1210,23 +1210,13 @@ class MainActivity : ComponentActivity() {
                 }
 
                 post("/api/pebble-take-screenshot") {
-                    // MOCK Implementation for Pebble Screenshot
-                    // In a real scenario, this would communicate via Bluetooth with the watch
-                    val mockBitmap = Bitmap.createBitmap(144, 168, Bitmap.Config.ARGB_8888)
-                    val canvas = android.graphics.Canvas(mockBitmap)
-                    val paint = android.graphics.Paint()
-                    
-                    // Random background
-                    val colors = listOf(android.graphics.Color.BLUE, android.graphics.Color.RED, android.graphics.Color.GREEN, android.graphics.Color.BLACK)
-                    mockBitmap.eraseColor(colors.random())
-                    
-                    paint.color = android.graphics.Color.WHITE
-                    paint.textSize = 20f
-                    canvas.drawText("Pebble Watch", 10f, 50f, paint)
-                    canvas.drawText(SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date()), 10f, 100f, paint)
-                    
-                    lastPebbleScreenshot = mockBitmap
-                    call.respondText("OK")
+                    val bitmap = PebbleScreenshotHelper.captureScreenshot()
+                    if (bitmap != null) {
+                        lastPebbleScreenshot = bitmap
+                        call.respondText("OK")
+                    } else {
+                        call.respond(HttpStatusCode.InternalServerError, "Failed to capture screenshot from Pebble")
+                    }
                 }
 
                 get("/") {
