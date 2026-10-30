@@ -16,9 +16,6 @@ import android.content.ComponentName
 import android.view.Surface
 import android.view.accessibility.AccessibilityManager
 import android.accessibilityservice.AccessibilityServiceInfo
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Watch
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -32,6 +29,7 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.net.Uri
 import androidx.activity.ComponentActivity
+import androidx.core.app.ActivityCompat
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -88,7 +86,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 import androidx.compose.ui.tooling.preview.Preview
 import com.google.gson.Gson
 import io.ktor.server.engine.*
-import io.ktor.server.netty.*
+import io.ktor.server.cio.*
 import io.ktor.server.routing.*
 import io.ktor.server.response.*
 import io.ktor.server.request.*
@@ -101,6 +99,8 @@ import io.ktor.http.content.*
 import io.ktor.utils.io.*
 import android.app.WallpaperManager
 import android.graphics.BitmapFactory
+import android.os.Build
+import android.util.Size
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -111,6 +111,7 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlin.math.abs
 import kotlin.system.exitProcess
 
 private const val NOTIFICATIONS_TAG = "INTERNAL://NOTIFICATIONS"
@@ -282,13 +283,19 @@ class MainActivity : ComponentActivity() {
         cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         cameraId = cameraManager?.cameraIdList?.firstOrNull { id ->
             cameraManager?.getCameraCharacteristics(id)?.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-        }
+        } ?: cameraManager?.cameraIdList?.firstOrNull()
 
-        if (!Environment.isExternalStorageManager()) {
-            try {
-                val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                startActivity(intent)
-            } catch (e: Exception) { e.printStackTrace() }
+        if (Build.VERSION.SDK_INT >= 30) {
+            if (!Environment.isExternalStorageManager()) {
+                try {
+                    val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                    startActivity(intent)
+                } catch (e: Exception) { e.printStackTrace() }
+            }
+        } else {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 100)
+            }
         }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -301,6 +308,10 @@ class MainActivity : ComponentActivity() {
             if (ContextCompat.checkSelfPermission(this, "android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
                 registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch("android.permission.POST_NOTIFICATIONS")
             }
+        }
+
+        if (ContextCompat.checkSelfPermission(this, "android.permission.ACCESS_LOCAL_NETWORK") != PackageManager.PERMISSION_GRANTED) {
+            registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch("android.permission.ACCESS_LOCAL_NETWORK")
         }
 
         if (!Settings.System.canWrite(this)) {
@@ -339,6 +350,8 @@ class MainActivity : ComponentActivity() {
         }
 
         createDefaultIndexHtml(defaultDir)
+        val serviceIntent = Intent(this, WebServerService::class.java)
+        startForegroundService(serviceIntent)
         startServer()
 
         setContent {
@@ -874,8 +887,17 @@ class MainActivity : ComponentActivity() {
         if (cameraId == null) return
         backgroundThread = HandlerThread("CameraBackground").also { it.start() }
         backgroundHandler = Handler(backgroundThread!!.looper)
-        
-        cameraImageReader = ImageReader.newInstance(1920, 1080, ImageFormat.JPEG, 2)
+
+        val characteristics = try { cameraManager?.getCameraCharacteristics(cameraId!!) } catch (e: Exception) { null }
+        val map = characteristics?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)
+        val jpegSize = jpegSizes?.maxByOrNull { it.width * it.height } ?: Size(1920, 1080)
+        val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)
+        val yuvSize = yuvSizes?.find { it.width == 640 && it.height == 480 }
+            ?: yuvSizes?.minByOrNull { abs(it.width - 640) + abs(it.height - 480) }
+            ?: Size(640, 480)
+
+        cameraImageReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
         cameraImageReader?.setOnImageAvailableListener({ reader ->
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val deferred = photoDeferred
@@ -892,7 +914,7 @@ class MainActivity : ComponentActivity() {
             } finally { image.close() }
         }, backgroundHandler)
 
-        previewImageReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2)
+        previewImageReader = ImageReader.newInstance(yuvSize.width, yuvSize.height, ImageFormat.YUV_420_888, 2)
         previewImageReader?.setOnImageAvailableListener({ reader ->
             reader.acquireLatestImage()?.close()
         }, backgroundHandler)
@@ -908,11 +930,13 @@ class MainActivity : ComponentActivity() {
                                 captureSession = session
                                 updateCaptureRequest()
                             }
-                            override fun onConfigureFailed(session: CameraCaptureSession) {}
+                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                Log.e("KtorServer", "Camera capture session configuration failed")
+                            }
                         }, backgroundHandler)
                     }
-                    override fun onDisconnected(camera: CameraDevice) { camera.close(); cameraDevice = null }
-                    override fun onError(camera: CameraDevice, error: Int) { camera.close(); cameraDevice = null }
+                    override fun onDisconnected(camera: CameraDevice) { camera.close(); cameraDevice = null; captureSession = null }
+                    override fun onError(camera: CameraDevice, error: Int) { camera.close(); cameraDevice = null; captureSession = null }
                 }, backgroundHandler)
             }
         } catch (e: Exception) { e.printStackTrace() }
@@ -926,6 +950,11 @@ class MainActivity : ComponentActivity() {
             builder.addTarget(previewImageReader!!.surface)
             builder.set(CaptureRequest.FLASH_MODE, if (isFlashlightOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
             session.setRepeatingRequest(builder.build(), null, backgroundHandler)
+            if (cameraId != null) {
+                try {
+                    cameraManager?.setTorchMode(cameraId!!, isFlashlightOn)
+                } catch (e: Exception) { e.printStackTrace() }
+            }
         } catch (e: Exception) { e.printStackTrace() }
     }
 
@@ -938,14 +967,44 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun takePhoto(): File {
+        if (cameraDevice == null || captureSession == null) {
+            val cameraOpened = CompletableDeferred<Boolean>()
+            runOnUiThread {
+                startCamera()
+            }
+            repeat(30) {
+                if (cameraDevice != null && captureSession != null) {
+                    cameraOpened.complete(true)
+                    return@repeat
+                }
+                delay(100)
+            }
+            if (cameraDevice == null || captureSession == null) {
+                throw Exception("Camera not ready")
+            }
+        }
+
         val session = captureSession ?: throw Exception("Camera not ready")
         val device = cameraDevice ?: throw Exception("Camera not ready")
         photoDeferred = CompletableDeferred()
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
         builder.addTarget(cameraImageReader!!.surface)
-        if (isFlashlightOn) builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+        if (isFlashlightOn) {
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+            try {
+                if (cameraId != null) {
+                    cameraManager?.setTorchMode(cameraId!!, true)
+                }
+            } catch (e: Exception) { e.printStackTrace() }
+        }
         session.capture(builder.build(), null, backgroundHandler)
-        return photoDeferred!!.await()
+        val resultFile = photoDeferred!!.await()
+        if (isFlashlightOn && cameraId != null) {
+            try {
+                cameraManager?.setTorchMode(cameraId!!, true)
+            } catch (e: Exception) { e.printStackTrace() }
+        }
+        return resultFile
     }
 
     private fun createDefaultIndexHtml(dir: File) {
@@ -1060,7 +1119,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startServer() {
-        server = embeddedServer(Netty, port = 8080) {
+        server = embeddedServer(CIO, host = "0.0.0.0", port = 8080) {
             routing {
                 post("/api/flashlight") {
                     try {
@@ -1220,53 +1279,66 @@ class MainActivity : ComponentActivity() {
                 }
 
                 get("/") {
-                    val currentPath = currentServedPath
-                    when (currentPath) {
-                        NOTIFICATIONS_TAG -> call.respondText(getNotificationsHtml(), ContentType.Text.Html)
-                        GPS_TAG -> call.respondText(getGpsHtml(), ContentType.Text.Html)
-                        BATTERY_TAG -> call.respondText(getBatteryHtml(), ContentType.Text.Html)
-                        APPS_TAG -> call.respondText(getAppsHtml(), ContentType.Text.Html)
-                        LOGCAT_TAG -> call.respondText(getLogcatHtml(), ContentType.Text.Html)
-                        PEBBLE_TAG -> call.respondText(getPebbleHtml(), ContentType.Text.Html)
-                        else -> {
-                            val dir = File(currentPath)
-                            val indexHtml = File(dir, "index.html")
-                            if (indexHtml.exists()) call.respondFile(indexHtml)
-                            else {
-                                val files = dir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name })) ?: emptyList()
-                                call.respondText(generateDirectoryListing("", files), ContentType.Text.Html)
+                    try {
+                        val currentPath = currentServedPath
+                        Log.d("KtorServer", "GET / received, currentPath=$currentPath")
+                        when (currentPath) {
+                            NOTIFICATIONS_TAG -> call.respondText(getNotificationsHtml(), ContentType.Text.Html)
+                            GPS_TAG -> call.respondText(getGpsHtml(), ContentType.Text.Html)
+                            BATTERY_TAG -> call.respondText(getBatteryHtml(), ContentType.Text.Html)
+                            APPS_TAG -> call.respondText(getAppsHtml(), ContentType.Text.Html)
+                            LOGCAT_TAG -> call.respondText(getLogcatHtml(), ContentType.Text.Html)
+                            PEBBLE_TAG -> call.respondText(getPebbleHtml(), ContentType.Text.Html)
+                            else -> {
+                                val dir = File(currentPath)
+                                val indexHtml = File(dir, "index.html")
+                                if (indexHtml.exists()) {
+                                    call.respondFile(indexHtml)
+                                } else {
+                                    val files = dir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name })) ?: emptyList()
+                                    call.respondText(generateDirectoryListing("", files), ContentType.Text.Html)
+                                }
                             }
                         }
+                    } catch (e: Exception) {
+                        Log.e("KtorServer", "Error in GET /", e)
+                        call.respondText("Internal Error: ${e.message}", ContentType.Text.Plain, HttpStatusCode.InternalServerError)
                     }
                 }
                 
                 get("/{path...}") {
-                    val relativePath = call.parameters.getAll("path")?.joinToString("/") ?: ""
-                    val currentPath = currentServedPath
-                    if (relativePath == "index.html" || relativePath == "index.htm") {
-                        when (currentPath) {
-                            NOTIFICATIONS_TAG -> { call.respondText(getNotificationsHtml(), ContentType.Text.Html); return@get }
-                            GPS_TAG -> { call.respondText(getGpsHtml(), ContentType.Text.Html); return@get }
-                            BATTERY_TAG -> { call.respondText(getBatteryHtml(), ContentType.Text.Html); return@get }
-                            APPS_TAG -> { call.respondText(getAppsHtml(), ContentType.Text.Html); return@get }
-                            LOGCAT_TAG -> { call.respondText(getLogcatHtml(), ContentType.Text.Html); return@get }
-                            PEBBLE_TAG -> { call.respondText(getPebbleHtml(), ContentType.Text.Html); return@get }
-                        }
-                    }
-                    val requestedFile = File(File(currentPath), relativePath)
-                    if (!requestedFile.exists()) { call.respond(HttpStatusCode.NotFound, "File not found"); return@get }
-                    if (requestedFile.isDirectory) {
-                        val indexHtml = File(requestedFile, "index.html")
-                        val indexHtm = File(requestedFile, "index.htm")
-                        when {
-                            indexHtml.exists() -> call.respondFile(indexHtml)
-                            indexHtm.exists() -> call.respondFile(indexHtm)
-                            else -> {
-                                val files = requestedFile.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name })) ?: emptyList()
-                                call.respondText(generateDirectoryListing(relativePath, files), ContentType.Text.Html)
+                    try {
+                        val relativePath = call.parameters.getAll("path")?.joinToString("/") ?: ""
+                        val currentPath = currentServedPath
+                        Log.d("KtorServer", "GET /$relativePath received, currentPath=$currentPath")
+                        if (relativePath == "index.html" || relativePath == "index.htm") {
+                            when (currentPath) {
+                                NOTIFICATIONS_TAG -> { call.respondText(getNotificationsHtml(), ContentType.Text.Html); return@get }
+                                GPS_TAG -> { call.respondText(getGpsHtml(), ContentType.Text.Html); return@get }
+                                BATTERY_TAG -> { call.respondText(getBatteryHtml(), ContentType.Text.Html); return@get }
+                                APPS_TAG -> { call.respondText(getAppsHtml(), ContentType.Text.Html); return@get }
+                                LOGCAT_TAG -> { call.respondText(getLogcatHtml(), ContentType.Text.Html); return@get }
+                                PEBBLE_TAG -> { call.respondText(getPebbleHtml(), ContentType.Text.Html); return@get }
                             }
                         }
-                    } else { call.respondFile(requestedFile) }
+                        val requestedFile = File(File(currentPath), relativePath)
+                        if (!requestedFile.exists()) { call.respond(HttpStatusCode.NotFound, "File not found"); return@get }
+                        if (requestedFile.isDirectory) {
+                            val indexHtml = File(requestedFile, "index.html")
+                            val indexHtm = File(requestedFile, "index.htm")
+                            when {
+                                indexHtml.exists() -> call.respondFile(indexHtml)
+                                indexHtm.exists() -> call.respondFile(indexHtm)
+                                else -> {
+                                    val files = requestedFile.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name })) ?: emptyList()
+                                    call.respondText(generateDirectoryListing(relativePath, files), ContentType.Text.Html)
+                                }
+                            }
+                        } else { call.respondFile(requestedFile) }
+                    } catch (e: Exception) {
+                        Log.e("KtorServer", "Error in GET path", e)
+                        call.respondText("Internal Error: ${e.message}", ContentType.Text.Plain, HttpStatusCode.InternalServerError)
+                    }
                 }
             }
         }.start(wait = false)
