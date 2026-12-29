@@ -3,11 +3,11 @@
   <component name="deploymentTargetSelector">
     <selectionStates>
       <SelectionState runConfigName="app">
-        <option name="selectionMode" value="DROPDOWN" />
-        <DropdownSelection timestamp="2026-10-30T16:46:06.960920094Z">
+        <option name="selectionMode" value="DIALOG" />
+        <DropdownSelection timestamp="2026-12-29T07:51:18.699689803Z">
           <Target type="DEFAULT_BOOT">
             <handle>
-              <DeviceId pluginId="Wireless" identifier="serviceName=adb-32081FDH2003S5-z7AFzz" />
+              <DeviceId pluginId="PhysicalDevice" identifier="serial=32081FDH2003S5" />
             </handle>
           </Target>
         </DropdownSelection>
@@ -15,12 +15,17 @@
           <targets>
             <Target type="DEFAULT_BOOT">
               <handle>
-                <DeviceId pluginId="Default" identifier="serial=192.168.188.38:5555;connection=f0f1be23" />
+                <DeviceId pluginId="PhysicalDevice" identifier="serial=R58M62ZHTTX" />
               </handle>
             </Target>
             <Target type="DEFAULT_BOOT">
               <handle>
                 <DeviceId pluginId="PhysicalDevice" identifier="serial=32081FDH2003S5" />
+              </handle>
+            </Target>
+            <Target type="DEFAULT_BOOT">
+              <handle>
+                <DeviceId pluginId="PhysicalDevice" identifier="serial=28202106100005369" />
               </handle>
             </Target>
           </targets>
