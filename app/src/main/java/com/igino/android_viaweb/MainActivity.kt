@@ -23,6 +23,8 @@ import android.media.ImageReader
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.HandlerThread
+import android.app.ActivityOptions
+import android.app.PendingIntent
 import android.provider.Settings
 import android.content.Intent
 import android.content.IntentFilter
@@ -314,6 +316,16 @@ class MainActivity : ComponentActivity() {
             registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch("android.permission.ACCESS_LOCAL_NETWORK")
         }
 
+        if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+            try {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(intent)
+            } catch (e: Exception) { e.printStackTrace() }
+        }
+
         if (!Settings.System.canWrite(this)) {
             try {
                 val intent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS)
@@ -544,17 +556,24 @@ class MainActivity : ComponentActivity() {
         """.trimIndent()
     }
 
-    private fun getInstalledApps(): List<Map<String, String>> {
+    private fun getInstalledApps(): List<Map<String, Any>> {
         val pm = packageManager
         val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
         return apps.filter { app ->
             pm.getLaunchIntentForPackage(app.packageName) != null
         }.map { app ->
+            val pInfo = try { pm.getPackageInfo(app.packageName, 0) } catch (e: Exception) { null }
+            val apkFile = File(app.sourceDir)
+            val apkSize = if (apkFile.exists()) apkFile.length() else 0L
             mapOf(
                 "name" to app.loadLabel(pm).toString(),
-                "packageName" to app.packageName
+                "packageName" to app.packageName,
+                "versionName" to (pInfo?.versionName ?: "N/A"),
+                "versionCode" to (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pInfo?.longVersionCode else pInfo?.versionCode ?: 0).toString(),
+                "apkSize" to apkSize,
+                "targetSdk" to app.targetSdkVersion
             )
-        }.sortedBy { it["name"] }
+        }.sortedBy { (it["name"] as String).lowercase() }
     }
 
     private fun getAppsHtml(): String {
@@ -565,45 +584,210 @@ class MainActivity : ComponentActivity() {
                 <title>App Launcher</title>
                 <meta name="viewport" content="width=device-width, initial-scale=1.0">
                 <style>
-                    body { font-family: sans-serif; padding: 20px; background-color: #f0f2f5; color: #1c1e21; }
-                    .container { max-width: 800px; margin: 0 auto; }
-                    h1 { text-align: center; color: #1877f2; }
-                    .app-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 20px; margin-top: 30px; }
-                    .app-card { background: white; padding: 15px; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); text-align: center; cursor: pointer; transition: transform 0.2s, box-shadow 0.2s; }
-                    .app-card:hover { transform: translateY(-5px); box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
-                    .app-icon { font-size: 2.5rem; margin-bottom: 10px; }
-                    .app-name { font-weight: bold; font-size: 0.9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-                    .app-package { font-size: 0.7rem; color: #65676b; overflow: hidden; text-overflow: ellipsis; }
+                    * { box-sizing: border-box; }
+                    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 20px; background-color: #f0f2f5; color: #1c1e21; height: 100vh; overflow: hidden; display: flex; flex-direction: column; }
+                    body { margin-left: 220px !important; }
+                    @media (max-width: 768px) { body { margin-left: 0 !important; } }
+                    .main-container { max-width: 800px; margin: 0 auto; width: 100%; display: flex; flex-direction: column; height: calc(100vh - 40px); }
+                    h1 { margin: 0 0 15px 0; color: #1877f2; text-align: center; font-size: 1.8rem; }
+                    
+                    .search-bar { width: 100%; padding: 12px 16px; font-size: 1rem; border: 1px solid #ccc; border-radius: 8px; margin-bottom: 15px; outline: none; }
+                    .search-bar:focus { border-color: #1877f2; box-shadow: 0 0 0 2px rgba(24,119,242,0.2); }
+                    
+                    .app-list { flex: 1; overflow-y: auto; background: white; border-radius: 12px; border: 1px solid #e0e0e0; box-shadow: 0 2px 8px rgba(0,0,0,0.05); margin-bottom: 20px; }
+                    .app-item { padding: 14px 18px; border-bottom: 1px solid #f0f0f0; cursor: pointer; transition: background 0.15s; }
+                    .app-item:last-child { border-bottom: none; }
+                    .app-item:hover { background-color: #f7f9fa; }
+                    .app-item.selected { background-color: #e7f3ff; border-left: 4px solid #1877f2; }
+                    .app-name { font-weight: 600; font-size: 1.05rem; color: #111; margin-bottom: 4px; }
+                    .app-package { font-size: 0.85rem; color: #65676b; }
+                    
+                    .bottom-panel { position: fixed; bottom: 0; left: 220px; right: 0; background: white; border-top: 1px solid #ccc; box-shadow: 0 -4px 20px rgba(0,0,0,0.15); padding: 20px; border-top-left-radius: 16px; border-top-right-radius: 16px; transform: translateY(100%); transition: transform 0.3s cubic-bezier(0.1, 0.9, 0.2, 1); z-index: 1000; max-width: 800px; margin: 0 auto; }
+                    @media (max-width: 768px) { .bottom-panel { left: 0; } }
+                    .bottom-panel.visible { transform: translateY(0); }
+                    .panel-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px; }
+                    .panel-title { font-size: 1.3rem; font-weight: bold; color: #1c1e21; margin: 0; }
+                    .panel-pkg { font-size: 0.85rem; color: #65676b; word-break: break-all; margin-top: 2px; }
+                    .close-btn { background: none; border: none; font-size: 1.5rem; cursor: pointer; color: #888; padding: 0 8px; }
+                    .close-btn:hover { color: #000; }
+                    
+                    .info-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; background: #f8f9fa; padding: 12px; border-radius: 8px; margin-bottom: 18px; }
+                    .info-item { display: flex; flex-direction: column; }
+                    .info-label { font-size: 0.75rem; text-transform: uppercase; color: #888; font-weight: bold; }
+                    .info-value { font-size: 0.95rem; color: #222; font-weight: 500; margin-top: 2px; }
+                    
+                    .panel-actions { display: flex; gap: 12px; justify-content: flex-end; }
+                    .btn-action { padding: 12px 24px; border: none; border-radius: 8px; font-size: 1rem; font-weight: bold; cursor: pointer; transition: background 0.2s, transform 0.1s; display: flex; align-items: center; justify-content: center; gap: 6px; text-decoration: none; }
+                    .btn-action:active { transform: scale(0.98); }
+                    .btn-launch { background: #1877f2; color: white; flex: 1; }
+                    .btn-launch:hover { background: #166fe5; }
+                    .btn-download { background: #42b72a; color: white; flex: 1; }
+                    .btn-download:hover { background: #36a420; }
+
+                    .modal-overlay { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center; z-index: 2000; opacity: 0; pointer-events: none; transition: opacity 0.2s; }
+                    .modal-overlay.visible { opacity: 1; pointer-events: auto; }
+                    .modal-box { background: white; border-radius: 12px; padding: 24px; max-width: 420px; width: 90%; box-shadow: 0 10px 30px rgba(0,0,0,0.25); text-align: center; }
+                    .modal-text { font-size: 1.1rem; font-weight: 500; color: #1c1e21; margin-bottom: 20px; }
+                    .modal-actions { display: flex; flex-direction: column; gap: 10px; }
+                    .btn-modal { padding: 12px 18px; border-radius: 8px; border: none; font-size: 0.95rem; font-weight: bold; cursor: pointer; transition: background 0.15s; }
+                    .btn-close-app { background: #dc3545; color: white; }
+                    .btn-close-app:hover { background: #c82333; }
+                    .btn-dismiss { background: #e4e6eb; color: #050505; }
+                    .btn-dismiss:hover { background: #d8dadf; }
                 </style>
             </head>
             <body>
                 ${getSidebarHtml()}
-                <div class="container">
+                <div class="main-container">
                     <h1>Installed Apps</h1>
-                    <div id="app-grid" class="app-grid">Loading apps...</div>
+                    <input type="text" id="searchInput" class="search-bar" placeholder="Cerca applicazione..." oninput="filterApps()" />
+                    <div id="app-list" class="app-list">Caricamento applicazioni...</div>
                 </div>
+
+                <div id="bottomPanel" class="bottom-panel">
+                    <div class="panel-header">
+                        <div>
+                            <div id="panelTitle" class="panel-title">App Name</div>
+                            <div id="panelPkg" class="panel-pkg">com.example.package</div>
+                        </div>
+                        <button class="close-btn" onclick="closePanel()">×</button>
+                    </div>
+                    <div class="info-grid">
+                        <div class="info-item">
+                            <span class="info-label">Versione</span>
+                            <span id="infoVersion" class="info-value">-</span>
+                        </div>
+                        <div class="info-item">
+                            <span class="info-label">Codice Versione</span>
+                            <span id="infoVersionCode" class="info-value">-</span>
+                        </div>
+                        <div class="info-item">
+                            <span class="info-label">Dimensione APK</span>
+                            <span id="infoSize" class="info-value">-</span>
+                        </div>
+                        <div class="info-item">
+                            <span class="info-label">Target SDK</span>
+                            <span id="infoTargetSdk" class="info-value">-</span>
+                        </div>
+                    </div>
+                    <div class="panel-actions">
+                        <button id="btnLaunch" class="btn-action btn-launch" onclick="launchCurrentApp()">Avvia</button>
+                        <button id="btnDownload" class="btn-action btn-download" onclick="downloadCurrentApp()">Scarica</button>
+                    </div>
+                </div>
+
+                <div id="launchModal" class="modal-overlay">
+                    <div class="modal-box">
+                        <div id="launchModalText" class="modal-text">App avviata sul telefono</div>
+                        <div class="modal-actions">
+                            <button class="btn-modal btn-close-app" onclick="bringToForeground()">Chiudi (Torna a questa app)</button>
+                            <button class="btn-modal btn-dismiss" onclick="dismissModal()">OK</button>
+                        </div>
+                    </div>
+                </div>
+
                 <script>
+                    let allApps = [];
+                    let selectedApp = null;
+
+                    function formatBytes(bytes) {
+                        if (!bytes || bytes === 0) return 'Sconosciuta';
+                        const k = 1024;
+                        const sizes = ['B', 'KB', 'MB', 'GB'];
+                        const i = Math.floor(Math.log(bytes) / Math.log(k));
+                        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+                    }
+
                     async function fetchApps() {
                         try {
                             const response = await fetch('/api/apps');
-                            const apps = await response.json();
-                            const grid = document.getElementById('app-grid');
-                            grid.innerHTML = apps.map(app => `
-                                <div class="app-card" onclick="launchApp('${"$"}{app.packageName}')">
-                                    <div class="app-icon">📱</div>
-                                    <div class="app-name" title="${"$"}{app.name}">${"$"}{app.name}</div>
-                                    <div class="app-package" title="${"$"}{app.packageName}">${"$"}{app.packageName}</div>
-                                </div>
-                            `).join('');
+                            allApps = await response.json();
+                            renderApps(allApps);
                         } catch (e) {
-                            document.getElementById('app-grid').innerText = 'Error loading apps';
+                            document.getElementById('app-list').innerText = 'Errore nel caricamento delle app';
                         }
                     }
-                    async function launchApp(pkg) {
-                        try {
-                            await fetch('/api/launch-app?package=' + pkg, { method: 'POST' });
-                        } catch (e) { alert('Failed to launch app'); }
+
+                    function renderApps(apps) {
+                        const list = document.getElementById('app-list');
+                        if (apps.length === 0) {
+                            list.innerHTML = '<div style="padding: 20px; text-align: center; color: #888;">Nessuna app trovata</div>';
+                            return;
+                        }
+                        list.innerHTML = apps.map(app => `
+                            <div class="app-item ${"$"}{selectedApp && selectedApp.packageName === app.packageName ? 'selected' : ''}" onclick="selectApp('${"$"}{app.packageName}')">
+                                <div class="app-name">${"$"}{app.name}</div>
+                                <div class="app-package">${"$"}{app.packageName}</div>
+                            </div>
+                        `).join('');
                     }
+
+                    function filterApps() {
+                        const query = document.getElementById('searchInput').value.toLowerCase();
+                        const filtered = allApps.filter(app => 
+                            app.name.toLowerCase().includes(query) || 
+                            app.packageName.toLowerCase().includes(query)
+                        );
+                        renderApps(filtered);
+                    }
+
+                    function selectApp(packageName) {
+                        selectedApp = allApps.find(a => a.packageName === packageName);
+                        if (!selectedApp) return;
+
+                        renderApps(allApps.filter(app => {
+                            const query = document.getElementById('searchInput').value.toLowerCase();
+                            return app.name.toLowerCase().includes(query) || app.packageName.toLowerCase().includes(query);
+                        }));
+
+                        document.getElementById('panelTitle').innerText = selectedApp.name;
+                        document.getElementById('panelPkg').innerText = selectedApp.packageName;
+                        document.getElementById('infoVersion').innerText = selectedApp.versionName || 'N/A';
+                        document.getElementById('infoVersionCode').innerText = selectedApp.versionCode || 'N/A';
+                        document.getElementById('infoSize').innerText = formatBytes(selectedApp.apkSize);
+                        document.getElementById('infoTargetSdk').innerText = selectedApp.targetSdk || 'N/A';
+
+                        document.getElementById('bottomPanel').classList.add('visible');
+                    }
+
+                    function closePanel() {
+                        document.getElementById('bottomPanel').classList.remove('visible');
+                        selectedApp = null;
+                        renderApps(allApps.filter(app => {
+                            const query = document.getElementById('searchInput').value.toLowerCase();
+                            return app.name.toLowerCase().includes(query) || app.packageName.toLowerCase().includes(query);
+                        }));
+                    }
+
+                    async function launchCurrentApp() {
+                        if (!selectedApp) return;
+                        try {
+                            const res = await fetch('/api/launch-app?package=' + encodeURIComponent(selectedApp.packageName), { method: 'POST' });
+                            if (res.ok) {
+                                document.getElementById('launchModalText').innerText = 'App "' + selectedApp.name + '" avviata sul telefono';
+                                document.getElementById('launchModal').classList.add('visible');
+                            } else {
+                                alert('Impossibile avviare l\'app');
+                            }
+                        } catch (e) { alert('Errore durante l\'avvio dell\'app'); }
+                    }
+
+                    async function bringToForeground() {
+                        dismissModal();
+                        try {
+                            await fetch('/api/bring-to-foreground', { method: 'POST' });
+                        } catch (e) { console.error('Error bringing to foreground', e); }
+                    }
+
+                    function dismissModal() {
+                        document.getElementById('launchModal').classList.remove('visible');
+                    }
+
+                    function downloadCurrentApp() {
+                        if (!selectedApp) return;
+                        window.location.href = '/api/download-apk?package=' + encodeURIComponent(selectedApp.packageName);
+                    }
+
                     fetchApps();
                 </script>
                 ${getWatchdogScript(APPS_TAG)}
@@ -881,6 +1065,51 @@ class MainActivity : ComponentActivity() {
         backgroundThread?.quitSafely()
         finishAffinity()
         exitProcess(0)
+    }
+
+    private fun bringAppToForeground() {
+        try {
+            val intent = Intent(applicationContext, MainActivity::class.java).apply {
+                action = Intent.ACTION_MAIN
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val options = ActivityOptions.makeBasic().apply {
+                    setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+                }.toBundle()
+
+                val pendingIntent = PendingIntent.getActivity(
+                    applicationContext,
+                    System.currentTimeMillis().toInt(),
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                pendingIntent.send(applicationContext, 0, null, null, null, null, options)
+            } else {
+                val pendingIntent = PendingIntent.getActivity(
+                    applicationContext,
+                    System.currentTimeMillis().toInt(),
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                pendingIntent.send()
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            try {
+                val fallbackIntent = Intent(applicationContext, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                }
+                startActivity(fallbackIntent)
+            } catch (ex: Exception) {
+                ex.printStackTrace()
+            }
+        }
     }
 
     private fun startCamera() {
@@ -1238,6 +1467,31 @@ class MainActivity : ComponentActivity() {
                         call.respondText("Launched")
                     } else {
                         call.respond(HttpStatusCode.NotFound, "App not found")
+                    }
+                }
+
+                post("/api/bring-to-foreground") {
+                    try {
+                        bringAppToForeground()
+                        call.respondText("Brought to foreground")
+                    } catch (e: Exception) {
+                        call.respond(HttpStatusCode.InternalServerError, "Error: ${e.message}")
+                    }
+                }
+
+                get("/api/download-apk") {
+                    val pkg = call.request.queryParameters["package"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+                    try {
+                        val appInfo = packageManager.getApplicationInfo(pkg, 0)
+                        val apkFile = File(appInfo.sourceDir)
+                        if (apkFile.exists()) {
+                            call.response.header("Content-Disposition", "attachment; filename=\"${pkg}.apk\"")
+                            call.respondFile(apkFile)
+                        } else {
+                            call.respond(HttpStatusCode.NotFound, "APK file not found")
+                        }
+                    } catch (e: Exception) {
+                        call.respond(HttpStatusCode.InternalServerError, "Error: ${e.message}")
                     }
                 }
 
